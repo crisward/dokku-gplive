@@ -58,6 +58,7 @@ type container struct {
 	Ports  []port
 	Mounts []mount
 	SizeRw int64
+	Labels map[string]string
 }
 
 func (c container) name() string {
@@ -130,4 +131,26 @@ func (d *dockerClient) stats(ctx context.Context, id string) (cpu, mem float64, 
 		mem = float64(used) / float64(s.Memory.Limit) * 100
 	}
 	return
+}
+
+// appName returns the dokku app a container belongs to, or "". It tries the
+// com.dokku.app-name label, then a dokku/<app>:latest image name, then an
+// <app>.<process>.<n> container name for one of the known apps. The last is
+// needed where containers are created from a bare image id. Ambassador
+// containers are not apps.
+func (c container) appName(known map[string]bool) string {
+	name := c.name()
+	if strings.HasSuffix(name, ".ambassador") {
+		return ""
+	}
+	if app := c.Labels["com.dokku.app-name"]; app != "" {
+		return app
+	}
+	if strings.HasPrefix(c.Image, "dokku/") {
+		return strings.TrimSuffix(strings.TrimPrefix(c.Image, "dokku/"), ":latest")
+	}
+	if m := reContainerName.FindStringSubmatch(name); m != nil && known[m[1]] {
+		return m[1]
+	}
+	return ""
 }

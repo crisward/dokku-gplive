@@ -70,3 +70,33 @@ func TestCpuPercent(t *testing.T) {
 		}
 	}
 }
+func TestAppName(t *testing.T) {
+	known := map[string]bool{"app1": true, "dokku": false}
+	cases := []struct {
+		c    container
+		want string
+	}{
+		{container{Names: []string{"/web.1"}, Image: "dokku/app1:latest"}, "app1"},
+		{container{Names: []string{"/web.1"}, Image: "sha256:abc", Labels: map[string]string{"com.dokku.app-name": "app1"}}, "app1"},
+		{container{Names: []string{"/x.ambassador"}, Image: "dokku/ambassador"}, ""},
+		{container{Names: []string{"/app1.web.1"}, Image: "sha256:abc"}, "app1"},
+		{container{Names: []string{"/other.web.1"}, Image: "sha256:abc"}, ""},
+		{container{Names: []string{"/dokku.postgres.db"}, Image: "postgres:14"}, ""},
+	}
+	for _, tc := range cases {
+		if got := tc.c.appName(known); got != tc.want {
+			t.Errorf("%v: got %q want %q", tc.c.Names, got, tc.want)
+		}
+	}
+}
+
+func TestOptionsToLines(t *testing.T) {
+	in := "--link dokku.mariadb.app:dokku-mariadb-app -v /home/dokku/app/storage/:/app/storage -e A=1\n"
+	want := "--link dokku.mariadb.app:dokku-mariadb-app\n-v /home/dokku/app/storage/:/app/storage\n-e A=1\n"
+	if got := optionsToLines(in); got != want {
+		t.Errorf("got %q", got)
+	}
+	if optionsToLines("  \n") != "" {
+		t.Error("empty input should give empty output")
+	}
+}

@@ -20,14 +20,15 @@ import (
 type obj = map[string]any
 
 var (
-	reVolHost   = regexp.MustCompile(`^-v ([^:]+)`)
-	reVolCont   = regexp.MustCompile(`[^:]+$`)
-	reSvcType   = regexp.MustCompile(`^--link dokku\.([^.]+)`)
-	reSvcName   = regexp.MustCompile(`([^.]+):[^:]+$`)
-	rePortPair  = regexp.MustCompile(`\d+->\d+`)
-	reCertName  = regexp.MustCompile(`^[^ ]+`)
-	reCertDate  = regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`)
-	rePluginVer = regexp.MustCompile(`^\S+\s+([0-9.]+)`)
+	reVolHost       = regexp.MustCompile(`^-v ([^:]+)`)
+	reVolCont       = regexp.MustCompile(`[^:]+$`)
+	reSvcType       = regexp.MustCompile(`^--link dokku\.([^.]+)`)
+	reSvcName       = regexp.MustCompile(`([^.]+):[^:]+$`)
+	rePortPair      = regexp.MustCompile(`\d+->\d+`)
+	reCertName      = regexp.MustCompile(`^[^ ]+`)
+	reCertDate      = regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`)
+	rePluginVer     = regexp.MustCompile(`^\S+\s+([0-9.]+)`)
+	reContainerName = regexp.MustCompile(`^(.+)\.[^.]+\.\d+$`)
 )
 
 func volumesFromOptions(options string) []obj {
@@ -183,13 +184,17 @@ func buildState(ctx context.Context) (obj, error) {
 		}
 	}
 
+	knownApps := map[string]bool{}
+	for _, a := range appnames {
+		knownApps[a] = true
+	}
 	services := getServices()
 	appContainers := map[string]*obj{}
 	for _, c := range cs {
 		name := c.name()
+		app := c.appName(knownApps)
 		switch {
-		case strings.HasPrefix(c.Image, "dokku/") && !strings.HasSuffix(name, ".ambassador"):
-			app := strings.TrimSuffix(strings.TrimPrefix(c.Image, "dokku/"), ":latest")
+		case app != "":
 			if a, ok := appContainers[app]; ok {
 				(*a)["processes"] = (*a)["processes"].(int) + 1
 			} else {
@@ -218,6 +223,7 @@ func buildState(ctx context.Context) (obj, error) {
 
 	apps := []obj{}
 	root := dokkuRoot()
+	reported := reportedDockerOptions(root, appnames)
 	for _, name := range appnames {
 		app := obj{"name": name, "expires_at": nil}
 		if ac, ok := appContainers[name]; ok {
@@ -245,6 +251,9 @@ func buildState(ctx context.Context) (obj, error) {
 		opts := obj{}
 		for _, stage := range []string{"build", "run", "deploy"} {
 			content, ok := readFile(filepath.Join(root, name, "DOCKER_OPTIONS_"+strings.ToUpper(stage)))
+			if !ok {
+				content, ok = reported[name+"/"+stage]
+			}
 			if !ok {
 				continue
 			}
@@ -297,4 +306,58 @@ func getState(print bool) error {
 	os.WriteFile(filepath.Join(cacheDir(), "state.json"), marshalState(state, true), 0o644)
 	postJSON(serverURLs(), "/duocms/api/dokku/state", marshalState(state, false), 2, 30*time.Second)
 	return nil
+}
+
+// reportedDockerOptions fetches docker options via `dokku docker-options:report`
+// for apps without DOCKER_OPTIONS_* files, which newer dokku no longer writes.
+// The result is keyed "<app>/<stage>" and has one option per line, the same
+// layout as the old files.
+func reportedDockerOptions(root string, appnames []string) map[string]string {
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, 4)
+		out = map[string]string{}
+	)
+	for _, app := range appnames {
+		for _, stage := range []string{"build", "run", "deploy"} {
+			if _, err := os.Stat(filepath.Join(root, app, "DOCKER_OPTIONS_"+strings.ToUpper(stage))); err == nil {
+				continue
+			}
+			wg.Add(1)
+			go func(app, stage string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				b, err := exec.Command("dokku", "--quiet", "docker-options:report", app, "--docker-options-"+stage).Output()
+				if err != nil {
+					return
+				}
+				if s := optionsToLines(string(b)); s != "" {
+					mu.Lock()
+					out[app+"/"+stage] = s
+					mu.Unlock()
+				}
+			}(app, stage)
+		}
+	}
+	wg.Wait()
+	return out
+}
+
+// optionsToLines turns "-v a:b --link x:y" into one option per line. A new
+// option starts at each field beginning with "-".
+func optionsToLines(s string) string {
+	var lines []string
+	for _, f := range strings.Fields(s) {
+		if strings.HasPrefix(f, "-") || len(lines) == 0 {
+			lines = append(lines, f)
+		} else {
+			lines[len(lines)-1] += " " + f
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
